@@ -52,7 +52,7 @@
     <div class="card">
       <div class="card-head">
         <h2>事务工作台 <span class="sub" id="tx-slot-hint"></span></h2>
-        <span class="hint">选择库存行与调整量 → 修改（申请行锁）→ 提交 / 回滚</span>
+        <span class="hint">选择库存行与调整量 → 修改（申请行锁）→ 提交 / 回滚；可填「最长等锁秒数」，留空则一直排队</span>
       </div>
       <div id="tx-grid" class="tx-grid"></div>
       <div id="closed-list" class="closed-list" hidden></div>
@@ -72,6 +72,8 @@
           <li>沿「等待者 → 持锁者（争用行）」构造等待图并找出环。</li>
           <li>建议回滚环内<strong>改动行数最少</strong>的事务；行数相同选<strong>后开启</strong>的。</li>
           <li>建议是快照：确认时服务端复核环内等待关系；环内关系变化会要求重新诊断，库存与锁不动。</li>
+          <li>单次修改可填最长等锁秒数；到期未获锁则撤下该次修改，事务恢复可继续，先前改动与持锁保留。</li>
+          <li>环内等待已超时会提示重新诊断；环外请求超时不影响确认。</li>
           <li>环外事务的启停与改动不影响确认。</li>
         </ol>
       </div>

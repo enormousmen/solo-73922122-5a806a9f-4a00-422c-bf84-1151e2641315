@@ -1,4 +1,4 @@
-"""对运行中的服务做真实 HTTP 冒烟：解环 + 建议过期 + 环外不影响。
+"""对运行中的服务做真实 HTTP 冒烟：解环 + 建议过期 + 环外不影响 + 等锁超时。
 
 用途：
   1) 本地：python3 -m gunicorn -w 1 -k gthread --threads 16 -b 0.0.0.0:8000 wsgi:app
@@ -11,6 +11,7 @@
 
 import json
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -131,6 +132,67 @@ code, out = req("POST", "/api/diagnose/confirm", {"fingerprint": fp, "recommende
 check(code == 200 and out.get("ok"), "环外变动后旧指纹确认仍成功")
 s = state()
 check(tx(s, "T3")["status"] == "active" and row(s, "R3")["lock_owner"] == "T3", "环外 T3/R3 不受确认影响")
+
+print(f"\n== 场景四：等锁超时（到期撤下本次修改、事务继续；放锁跳过到期请求）==")
+req("POST", "/api/reset")
+req("POST", "/api/transactions", {})                  # T1
+req("POST", "/api/transactions", {})                  # T2
+req("POST", "/api/transactions/T1/modify", {"row_id": "R1", "delta": 10})
+req("POST", "/api/transactions/T1/modify", {"row_id": "R3", "delta": 4})
+code, out = req("POST", "/api/transactions/T2/modify",
+                {"row_id": "R1", "delta": -2, "wait_seconds": 0.3})
+check(code == 200 and out["result"]["outcome"] == "queued" and out["result"]["deadline_wall"],
+      "填写最长等锁 0.3 秒：请求入队并返回截止时间")
+time.sleep(0.6)
+s = state()
+t2 = tx(s, "T2")
+check(t2["status"] == "active" and t2["pending"] is None, "到期后 T2 恢复进行中（无人工操作，仅查询状态）")
+check(row(s, "R1")["queue"] == [], "R1 队列已移除到期请求")
+check(any(e["kind"] == "timeout" and "截止" in e["text"] for e in s["events"]), "日志记录超时请求及其截止时间")
+check(any(x["tx_id"] == "T2" and x.get("deadline_wall") for x in s.get("recent_timeouts", [])),
+      "快照 recent_timeouts 可追溯超时")
+code, out = req("POST", "/api/transactions/T2/modify", {"row_id": "R2", "delta": 3})
+check(code == 200 and out["result"]["outcome"] == "granted", "超时后 T2 仍可继续操作其他行")
+code, out = req("POST", "/api/transactions/T2/commit", {})
+check(code == 200 and out.get("ok"), "超时后 T2 可正常提交")
+s = state()
+check(row(s, "R2")["committed"] == 83 and row(s, "R1")["committed"] == 100, "T2 的 R2+3 生效，被撤下的 R1-2 未生效")
+t1 = tx(s, "T1")
+check(t1["status"] == "active" and set(t1["holds"]) == {"R1", "R3"}, "T1 的先前改动与持锁保留")
+
+# 放锁跳过到期请求、按原顺序授予未到期请求
+req("POST", "/api/reset")
+for _ in range(3):
+    req("POST", "/api/transactions", {})              # T1 T2 T3
+req("POST", "/api/transactions/T1/modify", {"row_id": "R1", "delta": 10})
+req("POST", "/api/transactions/T2/modify", {"row_id": "R1", "delta": -2, "wait_seconds": 0.2})
+req("POST", "/api/transactions/T3/modify", {"row_id": "R1", "delta": -3})
+time.sleep(0.4)
+code, out = req("POST", "/api/transactions/T1/commit", {})
+check([g["tx_id"] for g in out["result"]["grants"]] == ["T3"], "放锁时跳过到期的 T2，把锁按原顺序授予 T3")
+s = state()
+check(row(s, "R1")["lock_owner"] == "T3" and tx(s, "T2")["status"] == "active",
+      "R1 归 T3；T2 已恢复进行中且未获锁")
+
+# 环内等待超时 -> 确认旧建议 409 wait_timeout；环外超时不影响确认
+req("POST", "/api/reset")
+req("POST", "/api/transactions", {})
+req("POST", "/api/transactions", {})
+req("POST", "/api/transactions/T1/modify", {"row_id": "R1", "delta": 10})
+req("POST", "/api/transactions/T2/modify", {"row_id": "R2", "delta": 5})
+req("POST", "/api/transactions/T1/modify", {"row_id": "R2", "delta": -2, "wait_seconds": 0.2})
+req("POST", "/api/transactions/T2/modify", {"row_id": "R1", "delta": -3})
+s = state()
+fp = s["cycles"][0]["fingerprint"]
+time.sleep(0.4)
+code, out = req("POST", "/api/diagnose/confirm",
+                {"fingerprint": fp, "recommended": s["cycles"][0]["recommended"]})
+check(code == 409 and out.get("code") == "wait_timeout", "环内等待超时 -> 409 wait_timeout")
+check(out.get("timeout", {}).get("tx_id") == "T1" and out["timeout"].get("deadline_wall"),
+      "返回环内超时请求与截止时间")
+check("重新诊断" in out.get("message", ""), "提示重新诊断")
+s = state()
+check(tx(s, "T2")["status"] == "waiting" and s["inventory"]["R1"] == 100, "确认被拒未回滚事务，库存保留")
 
 print(f"\nHTTP 冒烟完成：{N} 项检查，失败 {len(FAIL)} 项")
 if FAIL:

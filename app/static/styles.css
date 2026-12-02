@@ -183,6 +183,8 @@ body {
   padding: 9px 11px; font-size: .8rem; color: #6b4400;
 }
 .wait-box .wait-chain { font-weight: 700; margin-top: 2px; font-family: ui-monospace, Menlo, monospace; }
+.wait-box .wait-deadline { margin-top: 5px; color: #7a5200; }
+.wait-deadline-inline { color: var(--ink-3); font-size: .7rem; }
 
 .modify-form { display: flex; flex-direction: column; gap: 7px; }
 .modify-row { display: flex; gap: 7px; }
@@ -193,6 +195,8 @@ body {
 }
 .modify-row select { flex: 1.3; }
 .modify-row input[type="number"] { flex: 1; width: 90px; font-variant-numeric: tabular-nums; }
+.modify-row.wait-row input { flex: 1; width: 100%; }
+.modify-row.wait-row input::placeholder { color: var(--ink-3); font-size: .78rem; }
 .modify-row select:focus, .modify-row input:focus { outline: 2px solid rgba(53,86,214,.25); border-color: var(--brand); }
 .quick-deltas { display: flex; gap: 5px; flex-wrap: wrap; }
 .quick-deltas button {
@@ -286,6 +290,7 @@ body {
 .kind-cycle { background: #fce7f3; color: #be185d; }
 .kind-warn { background: #fff1e6; color: #c2410c; }
 .kind-ok { background: var(--green-soft); color: var(--green); }
+.kind-timeout { background: #ffe9d6; color: #9a3412; }
 .event-text { color: var(--ink-2); word-break: break-word; }
 
 /* ---------------- toast / footer ---------------- */

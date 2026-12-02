@@ -1,11 +1,15 @@
 """交付前试跑脚本：通过 Flask 测试客户端走完整 HTTP/JSON 链路。
 
-复现题目要求的两条关键演练：
+复现题目要求的关键演练：
   场景一 解环：经典 T1↔T2 互锁 -> 诊断 -> 按建议确认回滚 T2（同数选后开）
               -> T1 的排队请求按 FIFO 接手 -> T1 提交，公共库存更新。
   场景二 建议过期：诊断快照之后环内关系变化（手动回滚 T1）-> 旧指纹确认被
               服务端拒绝（409 cycle_changed），库存与锁保留；再演示环外变动不影响确认。
-另含：页面与静态资源可达、等待中禁止修改/提交、最多 4 笔、FIFO 接手顺序。
+  场景三 FIFO 排队接手顺序 + 4 笔事务上限。
+  场景四 单次修改的最长等锁秒数：到期撤下本次修改、事务继续；无刷新也会到期；
+              放锁时跳过到期请求、按原顺序授予未到期请求；环内超时确认提示重新诊断；
+              环外超时不影响确认。
+另含：页面与静态资源可达、等待中禁止修改/提交。
 
 运行：python3 tests/verify_drill.py
 """
@@ -13,6 +17,7 @@
 import json
 import os
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -263,6 +268,170 @@ status, data = call("POST", "/api/transactions/T1/modify", {"row_id": "R1", "del
 check(status == 400 and data["error"]["code"] == "bad_delta", "0 调整量返回 400")
 status, data = call("POST", "/api/transactions/T99/rollback", {})
 check(status == 404 and data["error"]["code"] == "tx_not_found", "不存在的事务返回 404")
+
+# ------------------------------------------------- 场景四：等锁超时
+
+print("\n" + "=" * 78)
+print("场景四：单次修改可填最长等锁秒数，到期撤下本次修改、事务继续")
+print("=" * 78)
+
+
+def setup_holder():
+    """T1 持 R1(+10)、R3(+4)；T2 空手。"""
+    call("POST", "/api/reset")
+    call("POST", "/api/transactions", {})  # T1
+    call("POST", "/api/transactions", {})  # T2
+    call("POST", "/api/transactions/T1/modify", {"row_id": "R1", "delta": 10})
+    call("POST", "/api/transactions/T1/modify", {"row_id": "R3", "delta": 4})
+    return call("GET", "/api/state")[1]["state"]
+
+
+# 4.1 填了超时：入队 -> 到期 -> 撤下 -> 事务继续
+st = setup_holder()
+status, data = step("T2 修改 T1 持有的 R1，填最长等锁 0.3 秒", "POST",
+                    "/api/transactions/T2/modify",
+                    {"row_id": "R1", "delta": -2, "wait_seconds": 0.3},
+                    show=lambda d: json.dumps(d.get("result"), ensure_ascii=False))
+check(status == 200 and data["result"]["outcome"] == "queued", "请求进入 R1 等待队列")
+check(data["result"]["deadline_wall"] is not None, "响应带等锁截止时间")
+check(data["result"]["wait_seconds"] == 0.3, "响应回显最长等锁秒数")
+st = state_of(data)
+t2 = tx(st, "T2")
+check(t2["status"] == "waiting" and t2["pending"]["deadline_wall"], "T2 转入等待且页面可取到截止时间")
+
+time.sleep(0.05)  # 在截止前，事务仍是等待状态
+st = call("GET", "/api/state")[1]["state"]
+check(tx(st, "T2")["status"] == "waiting", "截止前 T2 仍在等锁")
+
+time.sleep(0.45)  # 超过截止时间；只靠 HTTP 访问（无人工刷新/操作）
+st = call("GET", "/api/state")[1]["state"]
+t2 = tx(st, "T2")
+check(t2["status"] == "active" and t2["pending"] is None, "到期后 T2 恢复为进行中（本次修改已撤下）")
+check(row(st, "R1")["queue"] == [], "R1 队列中的到期请求已移除")
+check(row(st, "R1")["lock_owner"] == "T1", "R1 锁仍归 T1")
+check(t2["changed_rows"] == 0 and t2["holds"] == [], "被撤下的修改没有进入 T2 私有视图")
+timeout_events = [e for e in st["events"] if e["kind"] == "timeout"]
+check(len(timeout_events) >= 1, "事件日志写入超时事件")
+check(any("截止" in e["text"] and "T2" in e["text"] and "R1" in e["text"] for e in timeout_events),
+      "超时日志包含事务、行与截止时间")
+check(any(x["tx_id"] == "T2" and x["row_id"] == "R1" and x.get("deadline_wall")
+          for x in st.get("recent_timeouts", [])), "快照 recent_timeouts 可追溯超时请求及截止时间")
+
+# 超时后原事务继续操作：改别的行、提交；先前改动与持锁保留
+status, data = step("T2 超时后继续改 R2 并提交", "POST", "/api/transactions/T2/modify",
+                    {"row_id": "R2", "delta": 3})
+check(status == 200 and data["result"]["outcome"] == "granted", "T2 超时后仍可修改其他行")
+status, data = call("POST", "/api/transactions/T2/commit", {})
+check(status == 200 and data["ok"], "T2 可正常提交（事务未被中止）")
+st = call("GET", "/api/state")[1]["state"]
+check(row(st, "R2")["committed"] == 83, "T2 的 R2+3 生效")
+check(row(st, "R1")["committed"] == 100, "超时撤下的 R1-2 从未生效")
+t1 = tx(st, "T1")
+check(t1["status"] == "active" and set(t1["holds"]) == {"R1", "R3"},
+      "T1 的先前私有改动与行锁都保留（仍持 R1、R3）")
+check({c["row_id"]: c["private_value"] for c in t1["changes"]} == {"R1": 110, "R3": 204},
+      "T1 私有视图保持 R1=110、R3=204")
+
+# 4.2 留空：照常排队，不会到期
+st = setup_holder()
+status, data = step("T2 修改 R1，留空等锁秒数（不设超时）", "POST",
+                    "/api/transactions/T2/modify",
+                    {"row_id": "R1", "delta": -2, "wait_seconds": None})
+check(status == 200 and data["result"]["outcome"] == "queued", "留空时照常进入队列")
+check(data["result"]["wait_seconds"] is None and data["result"]["deadline_wall"] is None,
+      "留空时没有截止时间")
+time.sleep(0.4)
+st = call("GET", "/api/state")[1]["state"]
+check(tx(st, "T2")["status"] == "waiting", "未设超时的请求过了很久仍在排队")
+check(len(row(st, "R1")["queue"]) == 1, "队列未被清理")
+
+# 4.3 放锁时跳过到期请求，按原顺序把锁授予未到期的下一个
+call("POST", "/api/reset")
+call("POST", "/api/transactions", {})  # T1
+call("POST", "/api/transactions", {})  # T2
+call("POST", "/api/transactions", {})  # T3
+call("POST", "/api/transactions/T1/modify", {"row_id": "R1", "delta": 10})
+call("POST", "/api/transactions/T2/modify", {"row_id": "R1", "delta": -2, "wait_seconds": 0.2})
+call("POST", "/api/transactions/T3/modify", {"row_id": "R1", "delta": -3})
+st = call("GET", "/api/state")[1]["state"]
+check([q["tx_id"] for q in row(st, "R1")["queue"]] == ["T2", "T3"], "队列顺序 T2（短超时）→ T3（不超时）")
+time.sleep(0.3)
+# 不访问 /api/state（避免“刷新”顺带清理）：直接让 T1 提交放锁
+status, data = step("截止后 T1 提交放锁（未刷新页面）", "POST", "/api/transactions/T1/commit", {})
+grants = data["result"]["grants"]
+check([g["tx_id"] for g in grants] == ["T3"], "放锁时跳过已到期的 T2，按原顺序把锁授予 T3")
+st = call("GET", "/api/state")[1]["state"]
+check(row(st, "R1")["lock_owner"] == "T3", "R1 锁现归 T3")
+check(tx(st, "T2")["status"] == "active" and tx(st, "T2")["pending"] is None,
+      "T2 已因超时恢复进行中，未获得锁")
+check(tx(st, "T3")["status"] == "active" and {c["row_id"]: c["delta"] for c in tx(st, "T3")["changes"]} == {"R1": -3},
+      "T3 的改动生效")
+
+# 4.4 赶在截止前放锁：修改照常生效
+call("POST", "/api/reset")
+call("POST", "/api/transactions", {})  # T1
+call("POST", "/api/transactions", {})  # T2
+call("POST", "/api/transactions/T1/modify", {"row_id": "R1", "delta": 10})
+call("POST", "/api/transactions/T2/modify", {"row_id": "R1", "delta": -2, "wait_seconds": 30})
+status, data = step("截止前 T1 回滚放锁", "POST", "/api/transactions/T1/rollback", {})
+check([g["tx_id"] for g in data["result"]["grants"]] == ["T2"], "截止前获锁，T2 的修改照常生效")
+st = call("GET", "/api/state")[1]["state"]
+check(tx(st, "T2")["status"] == "active" and tx(st, "T2")["changes"][0]["private_value"] == 98,
+      "T2 获得 R1 写锁，私有视图 98")
+
+# 4.5 非法等锁秒数
+status, data = call("POST", "/api/transactions/T2/modify",
+                    {"row_id": "R1", "delta": 1, "wait_seconds": -1})
+check(status == 400 and data["error"]["code"] == "bad_wait_seconds", "负数等锁秒数返回 400")
+status, data = call("POST", "/api/transactions/T2/modify",
+                    {"row_id": "R1", "delta": 1, "wait_seconds": "abc"})
+check(status == 400 and data["error"]["code"] == "bad_wait_seconds", "非数字等锁秒数返回 400")
+
+# 4.6 环内等待超时 -> 确认建议提示重新诊断；环外超时不影响确认
+call("POST", "/api/reset")
+call("POST", "/api/transactions", {})  # T1
+call("POST", "/api/transactions", {})  # T2
+call("POST", "/api/transactions/T1/modify", {"row_id": "R1", "delta": 10})
+call("POST", "/api/transactions/T2/modify", {"row_id": "R2", "delta": 5})
+call("POST", "/api/transactions/T1/modify", {"row_id": "R2", "delta": -2, "wait_seconds": 0.2})
+call("POST", "/api/transactions/T2/modify", {"row_id": "R1", "delta": -3})
+st = call("GET", "/api/state")[1]["state"]
+check(len(st["cycles"]) == 1, "构造出环，且环内 T1 的等待有 0.2 秒截止")
+fp = st["cycles"][0]["fingerprint"]
+time.sleep(0.35)  # 环内 T1 等待到期
+status, data = step("环内等待已超时后确认旧建议", "POST", "/api/diagnose/confirm",
+                    {"fingerprint": fp, "recommended": st["cycles"][0]["recommended"]},
+                    show=lambda d: json.dumps({k: d.get(k) for k in ("ok", "code", "message", "timeout")},
+                                              ensure_ascii=False))
+check(status == 409 and data.get("code") == "wait_timeout", "环内等待超时 -> 409 wait_timeout")
+check("重新诊断" in data.get("message", ""), "提示重新诊断")
+check(data.get("timeout", {}).get("tx_id") == "T1" and data["timeout"].get("row_id") == "R2"
+      and data["timeout"].get("deadline_wall"), "返回超时的请求与截止时间")
+st = call("GET", "/api/state")[1]["state"]
+check(tx(st, "T2")["status"] == "waiting" and tx(st, "T2")["changed_rows"] == 1,
+      "确认被拒未回滚任何事务：T2 仍等待、改动保留")
+check(row(st, "R1")["committed"] == 100 and row(st, "R2")["committed"] == 80, "公共库存原样")
+
+# 环外请求超时不影响确认
+call("POST", "/api/reset")
+call("POST", "/api/transactions", {})  # T1
+call("POST", "/api/transactions", {})  # T2
+call("POST", "/api/transactions", {})  # T3
+call("POST", "/api/transactions/T1/modify", {"row_id": "R1", "delta": 10})
+call("POST", "/api/transactions/T3/modify", {"row_id": "R2", "delta": 1})
+call("POST", "/api/transactions/T2/modify", {"row_id": "R1", "delta": -2, "wait_seconds": 0.2})  # 环外
+call("POST", "/api/transactions/T1/modify", {"row_id": "R2", "delta": -5})
+call("POST", "/api/transactions/T3/modify", {"row_id": "R1", "delta": -6})
+st = call("GET", "/api/state")[1]["state"]
+check(len(st["cycles"]) == 1 and set(st["cycles"][0]["nodes"]) == {"T1", "T3"}, "环为 T1↔T3，T2 在环外等待")
+fp = st["cycles"][0]["fingerprint"]
+time.sleep(0.35)
+status, data = step("环外 T2 的等待超时后，确认环内建议", "POST", "/api/diagnose/confirm",
+                    {"fingerprint": fp, "recommended": st["cycles"][0]["recommended"]})
+check(status == 200 and data.get("ok") is True, "环外超时不影响确认，建议照常执行")
+st = call("GET", "/api/state")[1]["state"]
+check(tx(st, "T2")["status"] == "active" and tx(st, "T2")["changed_rows"] == 0,
+      "环外 T2 因超时恢复进行中且无改动")
 
 # ---------------------------------------------------------------- 汇总
 

@@ -11,7 +11,11 @@
 6. 按“等待者 -> 持锁者”的关系构造等待图（wait-for graph）并找环；
 7. 建议回滚环内“改动行数”最少的事务，行数相同选开启更晚（序号更大）的；
 8. 确认建议时重新核对环内等待关系指纹；变化则拒绝执行并保留库存与锁；
-9. 回滚撤销该事务全部改动、释放全部锁，再让等待者按原顺序接手。
+9. 回滚撤销该事务全部改动、释放全部锁，再让等待者按原顺序接手；
+10. 单次修改可指定“最长等锁秒数”：从入队起计时，到期仍未获锁则撤下该次
+    修改，事务恢复进行中（先前私有改动与持锁保留），并写入带截止时间的事件日志；
+11. 放锁推动队列时先剔除已到期请求，再按原顺序把锁授予第一个未到期请求；
+    后台计时线程保证即使没人刷新页面，到期请求也会被撤下。
 
 引擎不依赖任何第三方库，Flask 路由与测试脚本都通过 :class:`LockDrill`
 的方法操作它。
@@ -31,6 +35,7 @@ from typing import Any, Deque, Dict, List, Optional, Tuple
 # ---------------------------------------------------------------------------
 
 MAX_OPEN_TRANSACTIONS = 4
+MAX_WAIT_SECONDS = 3600.0     # 单次修改可填的最长等锁秒数上限（防止误填过大）
 
 # 初始公共库存（已提交值）。行号稳定，便于页面与脚本引用。
 SEED_ROWS: List[Dict[str, str]] = [
@@ -75,6 +80,10 @@ class PendingRequest:
     delta: int
     enqueue_seq: int          # 全局入队序号，决定 FIFO 顺序
     enqueued_at: float
+    enqueued_wall: str = ""
+    wait_seconds: Optional[float] = None   # 单次修改允许的最长等锁秒数；None = 一直等
+    deadline_mono: Optional[float] = None  # 到期时刻（单调时钟，用于判定）
+    deadline_wall: Optional[str] = None    # 到期时刻（墙上时间，用于日志/页面展示）
 
 
 @dataclass
@@ -118,6 +127,10 @@ class LockDrill:
         self._tx_seq = itertools.count(1)
         self._req_seq = itertools.count(1)
         self._event_seq = itertools.count(1)
+        # 等锁超时：后台计时线程在无人访问页面时也会定期清理到期请求。
+        self._reaper_stop = threading.Event()
+        self._reaper_thread: Optional[threading.Thread] = None
+        self._reaper_interval = 0.1
         self.reset(initial=True)
 
     # -- 基础工具 -----------------------------------------------------------
@@ -133,6 +146,119 @@ class LockDrill:
             del self.events[: len(self.events) - 300]
         return ev
 
+    def start_reaper(self, interval: float = 0.1) -> None:
+        """启动后台计时线程：即使没有请求/页面轮询，也会按截止时间撤下到期请求。
+
+        引擎本身不依赖该线程的正确性（每次放锁推动队列、每次快照都会先清理），
+        它只是保证“没人刷新网页”时状态也会到期推进。可重复调用，幂等。
+        """
+        with self._rl:
+            if self._reaper_thread is not None and self._reaper_thread.is_alive():
+                return
+            self._reaper_interval = interval
+            self._reaper_stop = threading.Event()
+            th = threading.Thread(target=self._reaper_loop, name="lock-wait-timeout-reaper",
+                                  daemon=True)
+            self._reaper_thread = th
+            th.start()
+
+    def stop_reaper(self) -> None:
+        with self._rl:
+            self._reaper_stop.set()
+            th = self._reaper_thread
+            self._reaper_thread = None
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=2.0)
+
+    def _reaper_loop(self) -> None:
+        while not self._reaper_stop.wait(self._reaper_interval):
+            try:
+                with self._rl:
+                    self._expire_due_locked()
+            except Exception:  # pragma: no cover - 后台线程不能因异常退出
+                pass
+
+    def _expire_due_locked(self, now: Optional[float] = None) -> List[Dict[str, Any]]:
+        """撤下所有已到期仍在排队的请求，并推动受影响的行。
+
+        返回被撤下的请求摘要列表。调用方必须持有引擎锁。
+        """
+        now = time.monotonic() if now is None else now
+        expired: List[Dict[str, Any]] = []
+        affected_rows: List[str] = []
+        for row_id, lock in self.locks.items():
+            keep: Deque[PendingRequest] = deque()
+            row_hit = False
+            for req in lock.queue:
+                if req.deadline_mono is None or req.deadline_mono > now:
+                    keep.append(req)
+                    continue
+                row_hit = True
+                expired.append(self._drop_expired_locked(lock, req, now))
+            if row_hit:
+                lock.queue = keep
+                affected_rows.append(row_id)
+        for row_id in affected_rows:
+            expired.extend(self._pump_expiry_grants_locked(row_id))
+        return expired
+
+    def _drop_expired_locked(self, lock: RowLock, req: PendingRequest,
+                             now: float) -> Dict[str, Any]:
+        """把单个到期请求从队列撤下，把事务恢复为可继续操作的进行中状态。"""
+        tx = self.txs.get(req.tx_id)
+        meta = self.row_meta[req.row_id]
+        waited = max(0.0, now - req.enqueued_at)
+        info = {
+            "req_id": req.req_id,
+            "tx_id": req.tx_id,
+            "row_id": req.row_id,
+            "delta": req.delta,
+            "holder": lock.owner,
+            "queued_at": time.strftime("%H:%M:%S", time.localtime(req.enqueued_wall)),
+            "deadline_wall": req.deadline_wall,
+            "wait_seconds": req.wait_seconds,
+            "waited_seconds": round(waited, 3),
+            "outcome": "expired",
+        }
+        if tx is None:
+            return info
+        # 记录最近的超时明细（供诊断确认判断“环内等待已超时”），保留最近 20 条。
+        self._expired_waits.append({
+            "tx_id": req.tx_id,
+            "row_id": req.row_id,
+            "req_id": req.req_id,
+            "deadline_wall": req.deadline_wall,
+            "wait_seconds": req.wait_seconds,
+            "created_seq": next(self._expired_seq),
+        })
+        if len(self._expired_waits) > 20:
+            del self._expired_waits[: len(self._expired_waits) - 20]
+        if tx.pending is not None and tx.pending.get("req_id") == req.req_id:
+            tx.pending = None
+            tx.status = STATUS_ACTIVE
+        self._log(
+            "timeout",
+            f"{req.tx_id} 对 {req.row_id}（{meta['name']}）{req.delta:+d} 的修改等待超时："
+            f"入队 {info['queued_at']}，截止 {req.deadline_wall}（最长等 {req.wait_seconds:g} 秒），"
+            f"已等待 {waited:.1f} 秒仍未获锁，本次修改已撤下；"
+            f"{req.tx_id} 恢复进行中，先前私有改动与持锁保留，可继续操作或手动重试。",
+        )
+        return info
+
+    def _pump_expiry_grants_locked(self, row_id: str) -> List[Dict[str, Any]]:
+        """清理到期请求后推动队列；对因“等锁事务恢复进行中”而获锁的情况补充日志。"""
+        lock = self.locks[row_id]
+        owner_before = lock.owner
+        grants = self._pump_locked(row_id)
+        for g in grants:
+            if owner_before is None:
+                self._log(
+                    "grant",
+                    f"等锁超时清理后：{g['tx_id']} 在 {row_id} 上的排队请求（未到期）按原顺序获得写锁，"
+                    f"改动 {g['delta']:+d} 生效，现持有 {row_id}。",
+                )
+        return grants
+
     def reset(self, initial: bool = False) -> None:
         """恢复初始库存并清空所有事务 / 锁 / 队列 / 日志。"""
         with self._rl:
@@ -142,6 +268,8 @@ class LockDrill:
             self.locks: Dict[str, RowLock] = {r["row_id"]: RowLock(row_id=r["row_id"]) for r in self.rows}
             self.txs: Dict[str, Transaction] = {}
             self.events: List[Event] = []
+            self._expired_waits: List[Dict[str, Any]] = []
+            self._expired_seq = itertools.count(1)
             self._tx_seq = itertools.count(1)
             self._req_seq = itertools.count(1)
             self._event_seq = itertools.count(1)
@@ -184,11 +312,14 @@ class LockDrill:
             )
         return tx
 
-    def modify(self, tx_id: str, row_id: str, delta: int) -> Dict[str, Any]:
+    def modify(self, tx_id: str, row_id: str, delta: int,
+               wait_seconds: Optional[float] = None) -> Dict[str, Any]:
         """对某行库存发起一步修改。
 
         行空闲或本事务已持该行锁 -> 立即授锁并把改动记入事务私有视图；
         行被他事务持有 -> 请求进入 FIFO 队列，事务转为 waiting。
+        ``wait_seconds`` 为本次修改允许的最长等锁秒数（从入队起算）：
+        留空（None）则一直排队；到期仍未获锁则撤下本次修改，事务恢复可操作。
         """
         with self._rl:
             if not isinstance(delta, int) or isinstance(delta, bool):
@@ -197,6 +328,7 @@ class LockDrill:
                 raise EngineError("bad_delta", "调整量不能为 0。", 400)
             if row_id not in self.locks:
                 raise EngineError("row_not_found", f"库存行 {row_id} 不存在。", 404)
+            wait_seconds = self._normalize_wait_seconds(wait_seconds)
             tx = self._get_open_tx(tx_id)
             if tx.status == STATUS_WAITING:
                 raise EngineError(
@@ -235,6 +367,14 @@ class LockDrill:
                         "row_id": row_id, "private_value": after_private}
 
             # 行被其他事务持有：入队等待，严格 FIFO。请求号即入队顺序号。
+            now = time.monotonic()
+            deadline_mono = None
+            deadline_wall = None
+            if wait_seconds is not None:
+                deadline_mono = now + float(wait_seconds)
+                deadline_wall = time.strftime(
+                    "%H:%M:%S", time.localtime(time.time() + float(wait_seconds))
+                )
             req_seq = next(self._req_seq)
             req = PendingRequest(
                 req_id=req_seq,
@@ -242,7 +382,11 @@ class LockDrill:
                 row_id=row_id,
                 delta=delta,
                 enqueue_seq=req_seq,
-                enqueued_at=time.monotonic(),
+                enqueued_at=now,
+                enqueued_wall=time.time(),
+                wait_seconds=wait_seconds,
+                deadline_mono=deadline_mono,
+                deadline_wall=deadline_wall,
             )
             lock.queue.append(req)
             position = len(lock.queue)
@@ -254,15 +398,48 @@ class LockDrill:
                 "enqueue_seq": req.enqueue_seq,
                 "position": position,
                 "holder": lock.owner,
+                "wait_seconds": wait_seconds,
+                "queued_wall": self._now_wall(),
+                "deadline_wall": deadline_wall,
             }
             holder = lock.owner
+            timeout_text = (
+                f"最长等锁 {wait_seconds:g} 秒（截止 {deadline_wall}），到期未获锁将撤下本次修改。"
+                if wait_seconds is not None
+                else "未设置等锁超时，将一直排队。"
+            )
             self._log(
                 "wait",
                 f"{tx_id} 请求修改 {row_id}（{meta['name']}）{delta:+d}：该行写锁由 {holder} 持有，"
-                f"请求进入等待队列（第 {position} 位，FIFO）；{tx_id} 转为等待，仅可回滚。",
+                f"请求进入等待队列（第 {position} 位，FIFO）；{timeout_text}"
+                f"{tx_id} 转为等待，等锁期间仅可回滚。",
             )
             return {"outcome": "queued", "tx_id": tx_id, "row_id": row_id,
-                    "holder": holder, "position": position, "req_id": req.req_id}
+                    "holder": holder, "position": position, "req_id": req.req_id,
+                    "wait_seconds": wait_seconds, "deadline_wall": deadline_wall}
+
+    @staticmethod
+    def _normalize_wait_seconds(raw: Any) -> Optional[float]:
+        """校验并归一化单次修改的最长等锁秒数；None/空 = 不限。"""
+        if raw is None or (isinstance(raw, str) and raw.strip() == ""):
+            return None
+        if isinstance(raw, bool):
+            raise EngineError("bad_wait_seconds", "最长等锁秒数必须是数字（留空表示一直排队）。", 400)
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            raise EngineError("bad_wait_seconds", "最长等锁秒数必须是数字（留空表示一直排队）。", 400)
+        if value != value or value in (float("inf"), float("-inf")):
+            raise EngineError("bad_wait_seconds", "最长等锁秒数必须是有限数字。", 400)
+        if value <= 0:
+            raise EngineError("bad_wait_seconds", "最长等锁秒数必须大于 0（留空表示一直排队）。", 400)
+        if value > MAX_WAIT_SECONDS:
+            raise EngineError(
+                "bad_wait_seconds",
+                f"最长等锁秒数不能超过 {MAX_WAIT_SECONDS:g} 秒。",
+                400,
+            )
+        return round(value, 3)
 
     def commit(self, tx_id: str) -> Dict[str, Any]:
         """提交：把私有改动写入公共库存，释放全部行锁并推动队列。"""
@@ -373,9 +550,14 @@ class LockDrill:
         return grants
 
     def _pump_locked(self, row_id: str) -> List[Dict[str, Any]]:
-        """把某行队列队首的有效请求授予锁；一次只授予一个（排他锁）。"""
+        """把某行队列队首的有效请求授予锁；一次只授予一个（排他锁）。
+
+        放锁时若队首请求已过等锁截止时间，则跳过它（撤下本次修改、事务恢复进行中），
+        继续按原顺序检查下一个未到期请求。
+        """
         lock = self.locks[row_id]
         granted: List[Dict[str, Any]] = []
+        now = time.monotonic()
         while lock.owner is None and lock.queue:
             req = lock.queue[0]
             tx = self.txs.get(req.tx_id)
@@ -387,6 +569,11 @@ class LockDrill:
                 or tx.pending.get("req_id") != req.req_id
             ):
                 lock.queue.popleft()
+                continue
+            if req.deadline_mono is not None and req.deadline_mono <= now:
+                # 到期：即使没有任何页面刷新/后台计时，放锁时也必须跳过它。
+                lock.queue.popleft()
+                self._drop_expired_locked(lock, req, now)
                 continue
             lock.queue.popleft()
             lock.owner = req.tx_id
@@ -410,6 +597,7 @@ class LockDrill:
     def wait_edges(self) -> List[Dict[str, Any]]:
         """返回当前所有等待边：等待者 -> 持锁者（含所争用的行）。"""
         with self._rl:
+            self._expire_due_locked()
             return self._wait_edges_locked()
 
     def _wait_edges_locked(self) -> List[Dict[str, Any]]:
@@ -428,11 +616,14 @@ class LockDrill:
                 "holder": holder,
                 "req_id": tx.pending["req_id"],
                 "enqueue_seq": tx.pending["enqueue_seq"],
+                "wait_seconds": tx.pending.get("wait_seconds"),
+                "deadline_wall": tx.pending.get("deadline_wall"),
             })
         return edges
 
     def find_cycles(self) -> List[Dict[str, Any]]:
         with self._rl:
+            self._expire_due_locked()
             return self._build_cycles_locked()
 
     def _build_cycles_locked(self) -> List[Dict[str, Any]]:
@@ -512,6 +703,38 @@ class LockDrill:
             )
         return victim["tx_id"], reason
 
+    def _cycle_wait_timeout_locked(self, fp_set: set) -> Optional[Dict[str, Any]]:
+        """若指纹某条环内等待边对应的请求已超时被撤下，返回该次超时的明细。
+
+        只有在恰好满足“该边诊断时存在、现在因超时消失”时返回，用于把标准
+        的 ``cycle_changed`` 细化为 ``wait_timeout``（内容为环内请求超时）。
+        环外请求的超时不进入指纹，因此这里永远只看指纹里的边。
+        """
+        if not fp_set:
+            return None
+        for item in self._expired_waits:
+            waiter = item["tx_id"]
+            row_id = item["row_id"]
+            edge = (waiter, row_id, None)
+            if not any(e[0] == edge[0] and e[1] == edge[1] for e in fp_set):
+                continue
+            # 该环内请求确实已不在当前队列中，且事务已从等待恢复为进行中
+            # （不是被手动回滚，也不是重新排了新的等待请求）。
+            tx = self.txs.get(waiter)
+            in_queue = any(q.req_id == item["req_id"] for q in self.locks[row_id].queue)
+            # 排除“请求其实是被正常授予锁”：那样事务会持有该行并已有该行改动。
+            got_lock = tx is not None and (row_id in tx.holds or row_id in tx.delta_by_row)
+            if (not in_queue and tx is not None and tx.status == STATUS_ACTIVE
+                    and not got_lock):
+                return {
+                    "tx_id": waiter,
+                    "row_id": row_id,
+                    "req_id": item["req_id"],
+                    "deadline_wall": item["deadline_wall"],
+                    "wait_seconds": item["wait_seconds"],
+                }
+        return None
+
     # -- 确认建议（带过期复核） ---------------------------------------------
 
     def confirm_recommendation(
@@ -527,9 +750,15 @@ class LockDrill:
         - 完全一致：环内关系未变，回滚建议事务（以服务端重新计算的建议为准）；
         - 不一致：环内等待关系已变化，拒绝执行，库存与锁原样保留，要求重新诊断。
         环外事务 / 环外行的变动不出现在指纹中，因此不影响确认。
+
+        等锁超时的处理：确认前先运行到期清理（即使无人刷新页面也会推进）。
+        若指纹不匹配，且**环内**某个等待请求已因超时被撤下，则返回 409
+        ``wait_timeout``，明确指出是哪次请求、截止时间，并提示重新诊断；
+        **环外**请求超时不进入指纹比对，不影响确认。
         """
         with self._rl:
             fp_set = {tuple(item) for item in fingerprint}  # type: ignore[arg-type]
+            self._expire_due_locked()
             cycles = self._build_cycles_locked()
             match = None
             for c in cycles:
@@ -538,6 +767,25 @@ class LockDrill:
                     break
 
             if match is None:
+                timeout_note = self._cycle_wait_timeout_locked(fp_set)
+                if timeout_note is not None:
+                    self._log(
+                        "warn",
+                        f"确认被拒绝（来源 {actor}）：环内 {timeout_note['tx_id']} 对 "
+                        f"{timeout_note['row_id']} 的行锁等待已于 {timeout_note['deadline_wall']} 到期并被撤下，"
+                        "诊断时的环已不成立；未回滚任何事务，请重新诊断。",
+                    )
+                    return {
+                        "ok": False,
+                        "code": "wait_timeout",
+                        "message": (
+                            f"环内 {timeout_note['tx_id']} 等待 {timeout_note['row_id']} 已超时"
+                            f"（截止 {timeout_note['deadline_wall']}），等待环已变化，请重新诊断；"
+                            "本次确认未改动库存与锁。"
+                        ),
+                        "timeout": timeout_note,
+                        "cycles": cycles,
+                    }
                 self._log(
                     "warn",
                     f"确认被拒绝（来源 {actor}）：诊断时的环内等待关系已不存在或发生变化，"
@@ -623,6 +871,9 @@ class LockDrill:
                 "holder": p["holder"],
                 "position": position,
                 "queue_length": len(lock.queue),
+                "wait_seconds": p.get("wait_seconds"),
+                "queued_wall": p.get("queued_wall"),
+                "deadline_wall": p.get("deadline_wall"),
             }
         return {
             "id": tx.tx_id,
@@ -640,6 +891,7 @@ class LockDrill:
 
     def snapshot(self) -> Dict[str, Any]:
         with self._rl:
+            self._expire_due_locked()
             rows = []
             for r in self.rows:
                 lock = self.locks[r["row_id"]]
@@ -651,17 +903,32 @@ class LockDrill:
                     "lock_owner": lock.owner,
                     "queue": [
                         {"req_id": q.req_id, "tx_id": q.tx_id, "delta": q.delta,
-                         "enqueue_seq": q.enqueue_seq}
+                         "enqueue_seq": q.enqueue_seq,
+                         "wait_seconds": q.wait_seconds,
+                         "deadline_wall": q.deadline_wall}
                         for q in lock.queue
                     ],
                 })
             txs = [self._tx_public_locked(t) for t in sorted(self.txs.values(), key=lambda t: t.seq)]
+            recent_timeouts = []
+            for item in self._expired_waits[-8:]:
+                meta = self.row_meta.get(item["row_id"], {})
+                recent_timeouts.append({
+                    "tx_id": item["tx_id"],
+                    "row_id": item["row_id"],
+                    "name": meta.get("name", ""),
+                    "req_id": item["req_id"],
+                    "deadline_wall": item["deadline_wall"],
+                    "wait_seconds": item["wait_seconds"],
+                })
             return {
                 "server_time": time.time(),
                 "max_transactions": MAX_OPEN_TRANSACTIONS,
+                "max_wait_seconds": MAX_WAIT_SECONDS,
                 "open_count": sum(1 for t in self.txs.values() if t.status in OPEN_STATUSES),
                 "rows": rows,
                 "inventory": dict(self.inventory),
+                "recent_timeouts": recent_timeouts,
                 "transactions": txs,
                 "edges": self._wait_edges_locked(),
                 "cycles": self._build_cycles_locked(),

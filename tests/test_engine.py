@@ -6,12 +6,14 @@
 import os
 import sys
 import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.engine import (  # noqa: E402
     MAX_OPEN_TRANSACTIONS,
+    MAX_WAIT_SECONDS,
     EngineError,
     LockDrill,
     STATUS_ACTIVE,
@@ -243,6 +245,188 @@ class EngineRulesTest(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["code"], "cycle_changed")
         self.assertEqual(self.e.txs["T2"].status, STATUS_WAITING)  # 未执行回滚
+
+    # -- 单次修改的等锁超时 ---------------------------------------------------
+
+    def _hold_r1_by_t1(self):
+        self.e.reset()
+        self.e.open_transaction()   # T1
+        self.e.open_transaction()   # T2
+        self.e.modify("T1", "R1", 10)
+        self.e.modify("T1", "R3", 4)   # T1 的“先前私有改动”
+
+    def test_timeout_cancels_only_that_modify_and_tx_continues(self):
+        self._hold_r1_by_t1()
+        res = self.e.modify("T2", "R1", -2, wait_seconds=0.05)
+        self.assertEqual(res["outcome"], "queued")
+        self.assertIsNotNone(res["deadline_wall"])
+        self.assertEqual(self.e.txs["T2"].status, STATUS_WAITING)
+        time.sleep(0.12)
+        # 无需任何放锁/刷新：过期请求在下一次访问时被撤下
+        snap = self.e.snapshot()
+        t2 = next(t for t in snap["transactions"] if t["id"] == "T2")
+        self.assertEqual(t2["status"], STATUS_ACTIVE)
+        self.assertIsNone(t2["pending"])
+        r1 = next(r for r in snap["rows"] if r["row_id"] == "R1")
+        self.assertEqual(r1["queue"], [])
+        self.assertEqual(r1["lock_owner"], "T1")
+        # 原事务继续操作：可以改其他行、也可以提交
+        self.e.modify("T2", "R2", 3)
+        self.e.commit("T2")
+        self.assertEqual(self.e.inventory["R2"], 83)
+        # 被撤下的 -2 从未生效
+        self.assertEqual(self.e.inventory["R1"], 100)
+        # 先前改动与持锁保留到事务结束
+        self.assertEqual(self.e.txs["T1"].status, STATUS_ACTIVE)
+        self.assertEqual(self.e.locks["R1"].owner, "T1")
+        self.assertEqual(dict(self.e.txs["T1"].delta_by_row), {"R1": 10, "R3": 4})
+
+    def test_timeout_keeps_prior_private_changes_and_locks(self):
+        self._hold_r1_by_t1()
+        self.e.modify("T2", "R2", 5)              # T2 先前改动，持 R2
+        self.e.modify("T2", "R1", -1, wait_seconds=0.05)   # 排队等 T1 的 R1
+        time.sleep(0.12)
+        # 手动触发清理的方式之一是等待图读取（快照内部已清理，这里直接检查）
+        self.e.snapshot()
+        t2 = self.e.txs["T2"]
+        self.assertEqual(t2.status, STATUS_ACTIVE)
+        self.assertEqual(t2.holds, {"R2"})
+        self.assertEqual(dict(t2.delta_by_row), {"R2": 5})
+        self.assertEqual(self.e.locks["R1"].owner, "T1")
+        # T2 仍可继续修改先前持有的行（重入）
+        self.e.modify("T2", "R2", 1)
+        self.assertEqual(self.e.txs["T2"].delta_by_row["R2"], 6)
+
+    def test_blank_wait_means_wait_forever(self):
+        # 省略 / null / 空串 都表示不设超时
+        for raw in (None, "", "  "):
+            with self.subTest(raw=raw):
+                self._hold_r1_by_t1()
+                res = self.e.modify("T2", "R1", -1, wait_seconds=raw)
+                self.assertEqual(res["outcome"], "queued")
+                self.assertIsNone(res["wait_seconds"])
+                self.assertIsNone(res["deadline_wall"])
+        # 明确验证：不设超时的等待不会到期
+        self._hold_r1_by_t1()
+        res = self.e.modify("T2", "R1", -1)
+        self.assertIsNone(res["wait_seconds"])
+        time.sleep(0.12)
+        self.e.snapshot()
+        self.assertEqual(self.e.txs["T2"].status, STATUS_WAITING)
+        self.assertEqual(len(self.e.locks["R1"].queue), 1)
+
+    def test_release_skips_expired_and_grants_next_in_order(self):
+        self._hold_r1_by_t1()
+        self.e.open_transaction()   # T3
+        self.e.modify("T2", "R1", -2, wait_seconds=0.05)   # T2 短超时，队首
+        self.e.modify("T3", "R1", -3)                      # T3 不超时，队尾
+        time.sleep(0.12)
+        # 不调用 snapshot（避免提前清理）：直接让 T1 放锁，放锁路径必须跳过到期请求
+        res = self.e.rollback("T1")
+        self.assertEqual([g["tx_id"] for g in res["grants"]], ["T3"])
+        r1 = self.e.locks["R1"]
+        self.assertEqual(r1.owner, "T3")
+        self.assertEqual([q.tx_id for q in r1.queue], [])
+        self.assertEqual(self.e.txs["T2"].status, STATUS_ACTIVE)
+        self.assertEqual(self.e.txs["T2"].delta_by_row, {})
+        self.assertEqual(self.e.txs["T3"].delta_by_row, {"R1": -3})
+
+    def test_release_grants_waiter_whose_deadline_not_reached(self):
+        self._hold_r1_by_t1()
+        self.e.modify("T2", "R1", -2, wait_seconds=30)     # 远未到期
+        res = self.e.rollback("T1")                        # 赶在截止前获锁
+        self.assertEqual([g["tx_id"] for g in res["grants"]], ["T2"])
+        self.assertEqual(self.e.txs["T2"].status, STATUS_ACTIVE)
+        self.assertEqual(self.e.txs["T2"].delta_by_row, {"R1": -2})
+        self.assertEqual(self.e.locks["R1"].owner, "T2")
+
+    def test_timeout_event_log_has_deadline(self):
+        self._hold_r1_by_t1()
+        self.e.modify("T2", "R1", -2, wait_seconds=0.05)
+        time.sleep(0.12)
+        self.e.snapshot()
+        events = [e for e in self.e.events if e.kind == "timeout"]
+        self.assertEqual(len(events), 1)
+        self.assertIn("T2", events[0].text)
+        self.assertIn("截止", events[0].text)
+        self.assertIn("R1", events[0].text)
+
+    def test_invalid_wait_seconds_rejected(self):
+        self._hold_r1_by_t1()
+        for raw in (0, -1, "abc", True, MAX_WAIT_SECONDS + 1):
+            with self.subTest(raw=raw):
+                with self.assertRaises(EngineError) as cm:
+                    self.e.modify("T2", "R1", 1, wait_seconds=raw)
+                self.assertEqual(cm.exception.code, "bad_wait_seconds")
+        # 非法参数不会产生任何排队请求
+        self.assertEqual(len(self.e.locks["R1"].queue), 0)
+
+    def test_background_reaper_expires_without_any_request(self):
+        self._hold_r1_by_t1()
+        self.e.modify("T2", "R1", -2, wait_seconds=0.05)
+        self.e.start_reaper(interval=0.02)
+        try:
+            deadline = time.time() + 2.0
+            while time.time() < deadline and self.e.txs["T2"].status != STATUS_ACTIVE:
+                time.sleep(0.02)   # 只等待，不访问引擎（不刷新页面）
+            self.assertEqual(self.e.txs["T2"].status, STATUS_ACTIVE)
+        finally:
+            self.e.stop_reaper()
+
+    def test_confirm_after_expired_in_cycle_prompts_rediagnose(self):
+        # 经典环，但 T2 的 R1 等待设 0.05 秒超时
+        self.e.reset()
+        self.e.open_transaction()   # T1
+        self.e.open_transaction()   # T2
+        self.e.modify("T1", "R1", 10)
+        self.e.modify("T2", "R2", 5)
+        self.e.modify("T1", "R2", -2, wait_seconds=0.05)   # 环内等待，短超时
+        self.e.modify("T2", "R1", -3)
+        fp = self.e.find_cycles()[0]["fingerprint"]
+        time.sleep(0.12)
+        # 环内 T1 的等待到期被撤下 -> 环消失
+        res = self.e.confirm_recommendation(fp, "T2")
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "wait_timeout")
+        self.assertEqual(res["timeout"]["tx_id"], "T1")
+        self.assertEqual(res["timeout"]["row_id"], "R2")
+        self.assertIn("重新诊断", res["message"])
+        # 未回滚任何事务，库存与锁保留；T1 的先前改动仍在
+        self.assertEqual(self.e.txs["T2"].status, STATUS_WAITING)
+        self.assertEqual(self.e.txs["T2"].delta_by_row, {"R2": 5})
+        self.assertEqual(self.e.txs["T1"].delta_by_row, {"R1": 10})
+        self.assertEqual(self.e.locks["R1"].owner, "T1")
+        self.assertEqual(self.e.locks["R2"].owner, "T2")
+        self.assertEqual(self.e.inventory["R1"], 100)
+
+    def test_confirm_unaffected_by_timeout_outside_cycle(self):
+        self.e.reset()
+        self.e.open_transaction()   # T1
+        self.e.open_transaction()   # T2
+        self.e.open_transaction()   # T3
+        self.e.modify("T1", "R1", 10)      # T1 持 R1
+        self.e.modify("T3", "R2", 1)       # T3 持 R2
+        self.e.modify("T2", "R1", -2, wait_seconds=0.05)   # 环外请求（T2 不参与环）
+        # 构造环：T1 等 R2（T3 持有），T3 等 R1（T1 持有）
+        self.e.modify("T1", "R2", -5)
+        self.e.modify("T3", "R1", -6)
+        cycles = self.e.find_cycles()
+        self.assertEqual(len(cycles), 1)
+        self.assertEqual(set(cycles[0]["nodes"]), {"T1", "T3"})
+        fp = cycles[0]["fingerprint"]
+        self.assertNotIn("T2", [e[0] for e in fp])
+        time.sleep(0.12)
+        # 环外 T2 的等待已超时；确认环内建议必须照常成功
+        res = self.e.confirm_recommendation(fp, cycles[0]["recommended"])
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.e.txs["T2"].status, STATUS_ACTIVE)
+        self.assertEqual(self.e.txs["T2"].delta_by_row, {})
+
+    def test_cycle_setup_has_no_false_timeout(self):
+        self.e.load_classic_scenario()
+        fp = self.e.find_cycles()[0]["fingerprint"]
+        res = self.e.confirm_recommendation(fp, "T2")
+        self.assertTrue(res["ok"], res)
 
     # -- 并发烟测 ------------------------------------------------------------
 

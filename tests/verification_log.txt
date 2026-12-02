@@ -4,16 +4,16 @@
   [PASS] GET / 返回 200
   [PASS] 首页包含标题「库存行锁演练台」
   [PASS] 首页引用 app.js / styles.css
-  [PASS] 静态资源 /static/app.js 可访问（25889 字节）
-  [PASS] 静态资源 /static/styles.css 可访问（15643 字节）
+  [PASS] 静态资源 /static/app.js 可访问（27886 字节）
+  [PASS] 静态资源 /static/styles.css 可访问（15962 字节）
   [PASS] GET /api/health 正常
 
 ==============================================================================
 场景一：经典互锁 -> 诊断 -> 确认建议 -> 解环 -> 接手 -> 提交
 ==============================================================================
 构造完成后状态：
-  T1 waiting   holds=['R1'] changed_rows=1 pending={'delta': -2, 'holder': 'T2', 'name': '机械键盘', 'position': 1, 'queue_length': 1, 'req_id': 1, 'row_id': 'R2'}
-  T2 waiting   holds=['R2'] changed_rows=1 pending={'delta': -3, 'holder': 'T1', 'name': '无线鼠标', 'position': 1, 'queue_length': 1, 'req_id': 2, 'row_id': 'R1'}
+  T1 waiting   holds=['R1'] changed_rows=1 pending={'deadline_wall': None, 'delta': -2, 'holder': 'T2', 'name': '机械键盘', 'position': 1, 'queue_length': 1, 'queued_wall': '00:51:13', 'req_id': 1, 'row_id': 'R2', 'wait_seconds': None}
+  T2 waiting   holds=['R2'] changed_rows=1 pending={'deadline_wall': None, 'delta': -3, 'holder': 'T1', 'name': '无线鼠标', 'position': 1, 'queue_length': 1, 'queued_wall': '00:51:13', 'req_id': 2, 'row_id': 'R1', 'wait_seconds': None}
   等待边： [('T1', 'R2', 'T2'), ('T2', 'R1', 'T1')]
   [PASS] 诊断到恰好 1 个等待环
   [PASS] 环内等待关系指纹正确
@@ -99,5 +99,79 @@
   [PASS] 不存在的事务返回 404
 
 ==============================================================================
-试跑完成：52 项检查，失败 0 项
+场景四：单次修改可填最长等锁秒数，到期撤下本次修改、事务继续
+==============================================================================
+
+>>> T2 修改 T1 持有的 R1，填最长等锁 0.3 秒
+    POST /api/transactions/T2/modify  body={"row_id": "R1", "delta": -2, "wait_seconds": 0.3}
+    <- HTTP 200
+    {"deadline_wall": "00:51:14", "holder": "T1", "outcome": "queued", "position": 1, "req_id": 1, "row_id": "R1", "tx_id": "T2", "wait_seconds": 0.3}
+  [PASS] 请求进入 R1 等待队列
+  [PASS] 响应带等锁截止时间
+  [PASS] 响应回显最长等锁秒数
+  [PASS] T2 转入等待且页面可取到截止时间
+  [PASS] 截止前 T2 仍在等锁
+  [PASS] 到期后 T2 恢复为进行中（本次修改已撤下）
+  [PASS] R1 队列中的到期请求已移除
+  [PASS] R1 锁仍归 T1
+  [PASS] 被撤下的修改没有进入 T2 私有视图
+  [PASS] 事件日志写入超时事件
+  [PASS] 超时日志包含事务、行与截止时间
+  [PASS] 快照 recent_timeouts 可追溯超时请求及截止时间
+
+>>> T2 超时后继续改 R2 并提交
+    POST /api/transactions/T2/modify  body={"row_id": "R2", "delta": 3}
+    <- HTTP 200
+  [PASS] T2 超时后仍可修改其他行
+  [PASS] T2 可正常提交（事务未被中止）
+  [PASS] T2 的 R2+3 生效
+  [PASS] 超时撤下的 R1-2 从未生效
+  [PASS] T1 的先前私有改动与行锁都保留（仍持 R1、R3）
+  [PASS] T1 私有视图保持 R1=110、R3=204
+
+>>> T2 修改 R1，留空等锁秒数（不设超时）
+    POST /api/transactions/T2/modify  body={"row_id": "R1", "delta": -2, "wait_seconds": null}
+    <- HTTP 200
+  [PASS] 留空时照常进入队列
+  [PASS] 留空时没有截止时间
+  [PASS] 未设超时的请求过了很久仍在排队
+  [PASS] 队列未被清理
+  [PASS] 队列顺序 T2（短超时）→ T3（不超时）
+
+>>> 截止后 T1 提交放锁（未刷新页面）
+    POST /api/transactions/T1/commit
+    <- HTTP 200
+  [PASS] 放锁时跳过已到期的 T2，按原顺序把锁授予 T3
+  [PASS] R1 锁现归 T3
+  [PASS] T2 已因超时恢复进行中，未获得锁
+  [PASS] T3 的改动生效
+
+>>> 截止前 T1 回滚放锁
+    POST /api/transactions/T1/rollback
+    <- HTTP 200
+  [PASS] 截止前获锁，T2 的修改照常生效
+  [PASS] T2 获得 R1 写锁，私有视图 98
+  [PASS] 负数等锁秒数返回 400
+  [PASS] 非数字等锁秒数返回 400
+  [PASS] 构造出环，且环内 T1 的等待有 0.2 秒截止
+
+>>> 环内等待已超时后确认旧建议
+    POST /api/diagnose/confirm  body={"fingerprint": [["T1", "R2", "T2"], ["T2", "R1", "T1"]], "recommended": "T2"}
+    <- HTTP 409
+    {"ok": false, "code": "wait_timeout", "message": "环内 T1 等待 R2 已超时（截止 00:51:15），等待环已变化，请重新诊断；本次确认未改动库存与锁。", "timeout": {"deadline_wall": "00:51:15", "req_id": 1, "row_id": "R2", "tx_id": "T1", "wait_seconds": 0.2}}
+  [PASS] 环内等待超时 -> 409 wait_timeout
+  [PASS] 提示重新诊断
+  [PASS] 返回超时的请求与截止时间
+  [PASS] 确认被拒未回滚任何事务：T2 仍等待、改动保留
+  [PASS] 公共库存原样
+  [PASS] 环为 T1↔T3，T2 在环外等待
+
+>>> 环外 T2 的等待超时后，确认环内建议
+    POST /api/diagnose/confirm  body={"fingerprint": [["T1", "R2", "T3"], ["T3", "R1", "T1"]], "recommended": "T3"}
+    <- HTTP 200
+  [PASS] 环外超时不影响确认，建议照常执行
+  [PASS] 环外 T2 因超时恢复进行中且无改动
+
+==============================================================================
+试跑完成：92 项检查，失败 0 项
 RESULT: ALL CHECKS PASSED ✅

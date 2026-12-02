@@ -53,8 +53,8 @@
     if (!resp.ok || !json || json.ok === false) {
       const msg = (json && json.error && json.error.message) ||
                   (json && json.message) || ('请求失败（HTTP ' + resp.status + '）');
-      if (json && json.code === 'cycle_changed') {
-        // 诊断过期：由 confirmCycle 专门处理，这里不弹通用 toast
+      if (json && (json.code === 'cycle_changed' || json.code === 'wait_timeout')) {
+        // 诊断过期 / 环内等锁超时：由 confirmCycle 专门处理，这里不弹通用 toast
         return json;
       }
       toast(msg, 'error');
@@ -214,11 +214,17 @@
     let bodyExtra = '';
     if (waiting && t.pending) {
       const p = t.pending;
+      const timeoutLine = p.wait_seconds != null
+        ? '<div class="wait-deadline">⏱ 本次修改最长等 ' + p.wait_seconds + ' 秒（入队 ' +
+          esc(p.queued_wall || '') + '，截止 <strong>' + esc(p.deadline_wall || '') +
+          '</strong>）；到期仍未获锁将撤下本次修改，事务恢复可继续操作。</div>'
+        : '<div class="wait-deadline">⏱ 本次修改未设等锁超时，将一直排队直到获得锁。</div>';
       bodyExtra = '<div class="wait-box">' +
         '<div>⏳ 修改 <strong>' + esc(p.row_id) + '（' + esc(p.name) + '）' +
         (p.delta > 0 ? ' +' : ' ') + p.delta + '</strong> 的请求正在排队：</div>' +
         '<div class="wait-chain">' + esc(t.id) + ' ──等 ' + esc(p.row_id) + '──▶ 持锁者 ' + esc(p.holder) +
         '（队列第 ' + p.position + ' / ' + p.queue_length + ' 位）</div>' +
+        timeoutLine +
         '<div style="margin-top:4px">等锁期间该事务只能<strong>回滚</strong>；锁按 FIFO 在释放后依次授予。</div>' +
         '</div>';
     }
@@ -226,6 +232,7 @@
     // 修改表单（仅 active 可用）
     const draftRow = drafts[t.id + '::row'] || s.rows[0].row_id;
     const draftDelta = drafts[t.id + '::delta'] != null ? drafts[t.id + '::delta'] : '';
+    const draftWait = drafts[t.id + '::wait'] != null ? drafts[t.id + '::wait'] : '';
     const options = s.rows.map((r) => {
       let label = r.row_id + ' ' + r.name + '（已提交 ' + r.committed + '）';
       if (r.lock_owner && r.lock_owner !== t.id) {
@@ -243,6 +250,10 @@
           '<select name="row_id" data-focus-key="' + esc(t.id) + ':row" aria-label="选择库存行">' + options + '</select>' +
           '<input name="delta" type="number" step="1" placeholder="调整量 ±" value="' + esc(draftDelta) +
                  '" data-focus-key="' + esc(t.id) + ':delta" inputmode="numeric" aria-label="库存调整量">' +
+        '</div>' +
+        '<div class="modify-row wait-row">' +
+          '<input name="wait_seconds" type="number" min="0.1" step="1" placeholder="最长等锁秒数（留空=一直等）" value="' + esc(draftWait) +
+                 '" data-focus-key="' + esc(t.id) + ':wait" inputmode="decimal" aria-label="本次修改最长等锁秒数">' +
         '</div>' +
         '<div class="quick-deltas">' +
           [-10, -1, 1, 10].map((d) =>
@@ -310,12 +321,16 @@
       const chain = renderCycleChain(c);
       const memberRows = c.members.map((m) => {
         const rec = m.id === c.recommended;
+        const waitCell = m.pending
+          ? '等待 ' + esc(m.pending.row_id) +
+            (m.pending.deadline_wall ? '<span class="wait-deadline-inline">（截止 ' + esc(m.pending.deadline_wall) + '）</span>' : '')
+          : '—';
         return '<tr class="' + (rec ? 'recommended-row' : '') + '">' +
           '<td><strong>' + esc(m.id) + '</strong>' + (rec ? '<span class="rec-tag">建议回滚</span>' : '') + '</td>' +
           '<td>' + m.changed_rows + ' 行</td>' +
           '<td>' + m.change_steps + ' 步</td>' +
           '<td>#' + m.seq + ' · ' + esc(m.opened_wall) + '</td>' +
-          '<td>' + (m.pending ? '等待 ' + esc(m.pending.row_id) : '—') + '</td>' +
+          '<td>' + waitCell + '</td>' +
           '</tr>';
       }).join('');
 
@@ -386,6 +401,7 @@
     return ({
       info: '信息', open: '开启', lock: '授锁', wait: '等待', grant: '接手',
       commit: '提交', rollback: '回滚', cycle: '环', warn: '警告', ok: '确认',
+      timeout: '超时',
     })[k] || k;
   }
 
@@ -449,14 +465,26 @@
       toast('请输入非 0 的整数调整量（正数入库，负数出库）。', 'error');
       return;
     }
+    // 最长等锁秒数：留空表示照常排队（不设超时）；填了必须是正数。
+    const rawWait = form.elements.wait_seconds ? form.elements.wait_seconds.value.trim() : '';
+    let waitSeconds = null;
+    if (rawWait !== '') {
+      waitSeconds = Number(rawWait);
+      if (!Number.isFinite(waitSeconds) || waitSeconds <= 0) {
+        toast('最长等锁秒数必须大于 0；留空表示一直排队。', 'error');
+        return;
+      }
+    }
     drafts[txId + '::row'] = rowId;
     drafts[txId + '::delta'] = String(delta);
+    drafts[txId + '::wait'] = rawWait;
     const j = await apiPost('/api/transactions/' + encodeURIComponent(txId) + '/modify',
-      { row_id: rowId, delta: delta });
+      { row_id: rowId, delta: delta, wait_seconds: waitSeconds });
     if (j && j.ok) {
       const r = j.result;
       if (r.outcome === 'queued') {
-        toast(txId + ' 的修改已排队，等待 ' + r.holder + ' 放锁（第 ' + r.position + ' 位）。', '');
+        const when = r.deadline_wall ? '，截止 ' + r.deadline_wall : '（未设超时）';
+        toast(txId + ' 的修改已排队，等待 ' + r.holder + ' 放锁（第 ' + r.position + ' 位' + when + '）。', '');
       } else {
         toast(txId + ' 已获得 ' + rowId + ' 写锁，改动进入私有视图。', 'success');
       }
@@ -506,8 +534,11 @@
       staleBanner = '';
       await refresh();
       captureDiagnosis();   // 用最新关系重建快照（可能出现其他环或无环）
-    } else if (j.code === 'cycle_changed') {
-      staleBanner = j.message || '环内等待关系已变化，请重新诊断。';
+    } else if (j.code === 'cycle_changed' || j.code === 'wait_timeout') {
+      const base = j.message || '环内等待关系已变化，请重新诊断。';
+      staleBanner = j.code === 'wait_timeout'
+        ? '环内等待已超时：' + base
+        : base;
       diagnosisSnap.stale = true;
       await refresh();
       renderDiagnosis(state.data.state);
@@ -581,6 +612,7 @@
       if (!card) return;
       const txId = card.dataset.txCard;
       if (el.name === 'delta') drafts[txId + '::delta'] = el.value;
+      if (el.name === 'wait_seconds') drafts[txId + '::wait'] = el.value;
       if (el.name === 'row_id') drafts[txId + '::row'] = el.value;
     });
     $('#tx-grid').addEventListener('change', (e) => {

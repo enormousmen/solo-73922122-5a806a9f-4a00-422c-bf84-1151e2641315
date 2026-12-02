@@ -1,29 +1,31 @@
-### python3 tests/test_engine.py
+test_background_reaper_expires_without_any_request (__main__.EngineRulesTest.test_background_reaper_expires_without_any_request) ... ok
+test_blank_wait_means_wait_forever (__main__.EngineRulesTest.test_blank_wait_means_wait_forever) ... ok
 test_classic_cycle_tie_picks_later_opened (__main__.EngineRulesTest.test_classic_cycle_tie_picks_later_opened) ... ok
 test_closed_tx_cannot_operate (__main__.EngineRulesTest.test_closed_tx_cannot_operate) ... ok
 test_commit_applies_all_rows_and_releases_locks (__main__.EngineRulesTest.test_commit_applies_all_rows_and_releases_locks) ... ok
 test_concurrent_modify_lock_integrity (__main__.EngineRulesTest.test_concurrent_modify_lock_integrity) ... ok
+test_confirm_after_expired_in_cycle_prompts_rediagnose (__main__.EngineRulesTest.test_confirm_after_expired_in_cycle_prompts_rediagnose) ... ok
 test_confirm_tampered_fingerprint_rejected (__main__.EngineRulesTest.test_confirm_tampered_fingerprint_rejected) ... ok
+test_confirm_unaffected_by_timeout_outside_cycle (__main__.EngineRulesTest.test_confirm_unaffected_by_timeout_outside_cycle) ... ok
+test_cycle_setup_has_no_false_timeout (__main__.EngineRulesTest.test_cycle_setup_has_no_false_timeout) ... ok
 test_fifo_grant_order_after_holder_rollback (__main__.EngineRulesTest.test_fifo_grant_order_after_holder_rollback) ... ok
 test_fifo_multiple_waiters_same_row_holder_commit (__main__.EngineRulesTest.test_fifo_multiple_waiters_same_row_holder_commit) ... ok
+test_invalid_wait_seconds_rejected (__main__.EngineRulesTest.test_invalid_wait_seconds_rejected) ... ok
 test_max_four_open_transactions (__main__.EngineRulesTest.test_max_four_open_transactions) ... ok
 test_outside_cycle_change_does_not_invalidate_confirm (__main__.EngineRulesTest.test_outside_cycle_change_does_not_invalidate_confirm) ... ok
 test_private_changes_vs_committed_view (__main__.EngineRulesTest.test_private_changes_vs_committed_view) ... ok
 test_recommend_fewest_changed_rows (__main__.EngineRulesTest.test_recommend_fewest_changed_rows) ... ok
+test_release_grants_waiter_whose_deadline_not_reached (__main__.EngineRulesTest.test_release_grants_waiter_whose_deadline_not_reached) ... ok
+test_release_skips_expired_and_grants_next_in_order (__main__.EngineRulesTest.test_release_skips_expired_and_grants_next_in_order) ... ok
 test_rollback_undoes_all_changes_and_cancels_queue (__main__.EngineRulesTest.test_rollback_undoes_all_changes_and_cancels_queue) ... ok
 test_stale_confirm_rejected_and_state_preserved (__main__.EngineRulesTest.test_stale_confirm_rejected_and_state_preserved) ... ok
 test_three_cycle_recommendation (__main__.EngineRulesTest.test_three_cycle_recommendation) ... ok
+test_timeout_cancels_only_that_modify_and_tx_continues (__main__.EngineRulesTest.test_timeout_cancels_only_that_modify_and_tx_continues) ... ok
+test_timeout_event_log_has_deadline (__main__.EngineRulesTest.test_timeout_event_log_has_deadline) ... ok
+test_timeout_keeps_prior_private_changes_and_locks (__main__.EngineRulesTest.test_timeout_keeps_prior_private_changes_and_locks) ... ok
 test_waiting_tx_only_rollback (__main__.EngineRulesTest.test_waiting_tx_only_rollback) ... ok
 
 ----------------------------------------------------------------------
-Ran 15 tests in 0.007s
+Ran 26 tests in 0.984s
 
 OK
-
-### python3 tests/verify_drill.py
-  [PASS] 0 调整量返回 400
-  [PASS] 不存在的事务返回 404
-
-==============================================================================
-试跑完成：52 项检查，失败 0 项
-RESULT: ALL CHECKS PASSED ✅

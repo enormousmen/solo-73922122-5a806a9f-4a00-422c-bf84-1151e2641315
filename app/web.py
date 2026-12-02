@@ -22,6 +22,8 @@ def create_app(preload_classic: bool = True) -> Flask:
         app.config["JSON_AS_ASCII"] = False
 
     engine = LockDrill()
+    # 后台计时线程：没有人刷新页面时，到期的等锁请求也会被撤下。
+    engine.start_reaper()
     if preload_classic:
         # 打开页面即是题目描述的开场：T1/T2 各锁一行、互等对方放锁。
         engine.load_classic_scenario()
@@ -80,8 +82,26 @@ def create_app(preload_classic: bool = True) -> Flask:
         except (TypeError, ValueError):
             return jsonify({"ok": False, "error": {"code": "bad_delta",
                                                   "message": "delta 必须是整数。"}}), 400
+        # 单次修改的最长等锁秒数：可省略 / null / 空串 = 不设超时，照常排队。
+        raw_wait = body.get("wait_seconds")
+        if isinstance(raw_wait, bool) or (
+            raw_wait is not None and not isinstance(raw_wait, (int, float, str))
+        ):
+            return jsonify({"ok": False, "error": {
+                "code": "bad_wait_seconds",
+                "message": "wait_seconds 必须是数字秒数，留空表示一直排队。"}}), 400
+        if isinstance(raw_wait, str):
+            if raw_wait.strip() == "":
+                raw_wait = None
+            else:
+                try:
+                    raw_wait = float(raw_wait)
+                except ValueError:
+                    return jsonify({"ok": False, "error": {
+                        "code": "bad_wait_seconds",
+                        "message": "wait_seconds 必须是数字秒数，留空表示一直排队。"}}), 400
         try:
-            result = engine.modify(tx_id, row_id, delta_int)
+            result = engine.modify(tx_id, row_id, delta_int, wait_seconds=raw_wait)
             return jsonify({"ok": True, "result": result, "state": engine.snapshot()})
         except EngineError as e:
             return _engine_error(e)
